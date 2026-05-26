@@ -785,6 +785,131 @@ class RandomDecreasing01Sequence:
         return (text,)
 
 
+class LTXVLatentTrim:
+    """Обрезка латентного видео по slice-синтаксису Python: '2:' — обрезать 2 кадра в начале, ':-2' — с конца."""
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {
+            "samples": ("LATENT",),
+            "trim": ("STRING", {"default": ":", "multiline": False}),
+        }}
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "trim"
+    CATEGORY = "custom_node_experiments"
+
+    def _parse_slice(self, text: str, max_len: int) -> tuple:
+        """Парсит строку в стиле Python slice ('2:', ':-3', '1:5') и возвращает кортеж (start, end)."""
+        text = text.strip()
+        if text == ":":
+            return (0, max_len)
+        parts = text.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"Неверный формат slice: '{text}'. Ожидался формат вида '2:', ':-3', '1:5'.")
+        start_str, end_str = parts
+        start = int(start_str) if start_str else 0
+        end = int(end_str) if end_str else max_len
+        return (start, end)
+
+    def trim(self, samples, trim):
+        latent = samples.copy()
+        tensor = samples["samples"]
+        num_frames = tensor.shape[2]
+
+        start, end = self._parse_slice(trim, num_frames)
+
+        trimmed = tensor[:, :, start:end, :, :]
+        latent["samples"] = trimmed
+
+        return (latent,)
+
+
+def _ltxv_reshape_to(target_shape: torch.Size, tensor: torch.Tensor) -> torch.Tensor:
+    """Переводит тензор латента в форму [batch, C, frames, H, W].
+
+    LTXV латенты могут приходить в разной форме:
+    - [C, frames, H, W]  — без batch-дименшн
+    - [batch, C, frames, H, W]  — стандартная
+    - [batch, frames, C, H, W]  — переставленный channels
+    Мы приводим к единому виду, сохраняя batch-размер (dim=0) как у target.
+    """
+    if tensor.dim() == 4:
+        # [C, frames, H, W] -> добавляем batch
+        tensor = tensor.unsqueeze(0)
+    elif tensor.dim() == 5:
+        # Проверяем, не переставлен ли channels (batch, frames, C, H, W)
+        # Правильный порядок: [batch, C, frames, H, W], значит tensor.shape[1] > tensor.shape[2]
+        # обычно: C=128, frames=число_кадров (маленькое), H=16, W=24
+        if tensor.shape[1] < tensor.shape[2]:
+            # Возможно порядок [batch, frames, C, H, W] — меняем местами 1 и 2
+            tensor = tensor.permute(0, 2, 1, 3, 4)
+    return tensor
+
+
+def _ltxv_concat_latents(latents: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor] | None:
+    """Склеивает латенты по оси frames (dim=2)."""
+    if len(latents) == 0:
+        return None
+
+    output = latents[0].copy()
+    tensors = []
+
+    for latent in latents:
+        t = latent["samples"]
+        tensors.append(t)
+
+    output["samples"] = torch.cat(tensors, dim=2)
+    return output
+
+
+class LTXVLatentConcat:
+    """Склеивает два и более латентных видео по оси кадров (frame dimension).
+
+    Поддержка autogrow: добавляй порты через UI-кнопку '+' на нодe
+    (samples3, samples4, ...). Максимум 50 портов.
+    """
+
+    MAX_INPUTS = 50
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "samples1": ("LATENT",),
+                "samples2": ("LATENT",),
+            },
+            "optional": {
+                f"samples{i}": ("LATENT",) for i in range(3, s.MAX_INPUTS + 1)
+            },
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "concat"
+    CATEGORY = "custom_node_experiments"
+
+    def concat(self, samples1, samples2, samples3=None, samples4=None, samples5=None,
+               samples6=None, samples7=None, samples8=None, samples9=None, samples10=None,
+               samples11=None, samples12=None, samples13=None, samples14=None, samples15=None,
+               samples16=None, samples17=None, samples18=None, samples19=None, samples20=None,
+               samples21=None, samples22=None, samples23=None, samples24=None, samples25=None,
+               samples26=None, samples27=None, samples28=None, samples29=None, samples30=None,
+               samples31=None, samples32=None, samples33=None, samples34=None, samples35=None,
+               samples36=None, samples37=None, samples38=None, samples39=None, samples40=None,
+               samples41=None, samples42=None, samples43=None, samples44=None, samples45=None,
+               samples46=None, samples47=None, samples48=None, samples49=None, samples50=None,
+               **kwargs):
+        latents = []
+        for i in range(1, self.MAX_INPUTS + 1):
+            lat = locals().get(f"samples{i}")
+            if lat is not None:
+                latents.append(lat)
+            else:
+                break
+
+        return (_ltxv_concat_latents(latents),)
+
+
 NODE_CLASS_MAPPINGS = {
     "ImageScaleToTotalPixelsRound64": ImageScaleToTotalPixelsRound64,
     "ImageBlendLighter": ImageBlendLighter,
@@ -800,6 +925,8 @@ NODE_CLASS_MAPPINGS = {
     "ImageMirrorPad": ImageMirrorPad,
     "ImageCropBorders": ImageCropBorders,
     "ImageStitcher": ImageStitcher,
-    "ImageScaleToQwen":ImageScaleToQwen,
+    "ImageScaleToQwen": ImageScaleToQwen,
     "RandomDecreasing01Sequence": RandomDecreasing01Sequence,
+    "LTXVLatentTrim": LTXVLatentTrim,
+    "LTXVLatentConcat": LTXVLatentConcat,
 }
