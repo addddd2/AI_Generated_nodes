@@ -748,6 +748,43 @@ class ImageScaleToQwen:
         s = s.movedim(1,-1)
         return (s,)
 
+
+class RandomDecreasing01Sequence:
+    """Текст: случайные числа в [0,1], строго убывающие от 1.0 к 0.0, воспроизводимо по сиду."""
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "count": ("INT", {"default": 8, "min": 2, "max": 256, "step": 1}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "step": 1}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "generate"
+    CATEGORY = "custom_node_experiments"
+
+    def generate(self, count, seed):
+        rng = random.Random(seed)
+        if count < 2:
+            count = 2
+        if count == 2:
+            values = [1.0, 0.0]
+        else:
+            middle = count - 2
+            eps = 1e-12
+            # (0,1) со сдвигом от границ, чтобы 1.0 > … > 0.0 строго
+            inner = [
+                eps + (1.0 - 2.0 * eps) * rng.random() for _ in range(middle)
+            ]
+            inner.sort(reverse=True)
+            values = [1.0] + inner + [0.0]
+
+        text = ", ".join(f"{v:.4f}" for v in values)
+        return (text,)
+
+
 NODE_CLASS_MAPPINGS = {
     "ImageScaleToTotalPixelsRound64": ImageScaleToTotalPixelsRound64,
     "ImageBlendLighter": ImageBlendLighter,
@@ -764,4 +801,5 @@ NODE_CLASS_MAPPINGS = {
     "ImageCropBorders": ImageCropBorders,
     "ImageStitcher": ImageStitcher,
     "ImageScaleToQwen":ImageScaleToQwen,
+    "RandomDecreasing01Sequence": RandomDecreasing01Sequence,
 }
