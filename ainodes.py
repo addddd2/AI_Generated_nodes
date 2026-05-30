@@ -1079,6 +1079,108 @@ class DiTImagesTileMerge:
             
         out_images = torch.stack(out_images)
         return (out_images,)
+        
+
+class LatentBatchToLatentList:
+    """
+    Разбивает один батч латентных изображений на список отдельных LATENT объектов.
+    Полезно, когда нужно применить разные промпты/параметры к каждому элементу батча.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latents": ("LATENT",),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    OUTPUT_IS_LIST = (True,)  # Говорим ComfyUI, что возвращаем массив латентов
+    FUNCTION = "split"
+    CATEGORY = "DiT/Utils"
+
+    def split(self, latents):
+        samples = latents["samples"]
+        B = samples.shape[0]
+        
+        result = []
+        for i in range(B):
+            # Создаём новый объект LATENT с батч-сайзом 1
+            item = {"samples": samples[i:i+1].clone()}
+            
+            # Если есть noise_mask — тоже разбиваем его
+            if "noise_mask" in latents and latents["noise_mask"] is not None:
+                item["noise_mask"] = latents["noise_mask"][i:i+1].clone()
+                
+            result.append(item)
+            
+        return (result,)
+
+
+class LatentListToLatentBatch:
+    """
+    Обратная нода: склеивает список отдельных LATENT обратно в один батч.
+    Принимает несколько латентов (через '+'-кнопку ComfyUI) и объединяет их.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latents": ("LATENT",),  # ComfyUI автоматически соберёт их в список
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    INPUT_IS_LIST = True  # Принимаем список входов
+    FUNCTION = "merge"
+    CATEGORY = "DiT/Utils"
+
+    def merge(self, latents):
+        # latents — это список (или кортеж) из нескольких LATENT объектов
+        samples_list = []
+        masks_list = []
+        has_masks = False
+        
+        for lt in latents:
+            samples_list.append(lt["samples"])
+            if "noise_mask" in lt and lt["noise_mask"] is not None:
+                masks_list.append(lt["noise_mask"])
+                has_masks = True
+            else:
+                masks_list.append(None)
+                
+        # Проверяем, что все латенты имеют одинаковый spatial размер
+        base_shape = samples_list[0].shape
+        for s in samples_list[1:]:
+            if s.shape[1:] != base_shape[1:]:
+                raise ValueError(
+                    f"Все латенты должны иметь одинаковый размер (C, H, W). "
+                    f"Получено: {base_shape[1:]} и {s.shape[1:]}"
+                )
+                
+        # Склейка в один батч
+        merged_samples = torch.cat(samples_list, dim=0)
+        
+        result = {"samples": merged_samples}
+        
+        if has_masks:
+            # Если хотя бы у одного есть маска — склеиваем все, недостающие дополняем нулями
+            full_masks = []
+            for m, s in zip(masks_list, samples_list):
+                if m is not None:
+                    full_masks.append(m)
+                else:
+                    # Создаём маску того же spatial размера, что и латент
+                    dummy_mask = torch.zeros(
+                        (s.shape[0], s.shape[2], s.shape[3]),
+                        dtype=s.dtype,
+                        device=s.device
+                    )
+                    full_masks.append(dummy_mask)
+            result["noise_mask"] = torch.cat(full_masks, dim=0)
+            
+        return (result,)
+
 
 
 
@@ -1103,4 +1205,6 @@ NODE_CLASS_MAPPINGS = {
     "LTXVLatentConcat": LTXVLatentConcat,
     "DiTLatentTileSplit": DiTLatentTileSplit,
     "DiTImagesTileMerge": DiTImagesTileMerge,
+    "LatentBatchToLatentList": LatentBatchToLatentList,
+    "LatentListToLatentBatch": LatentListToLatentBatch,
 }
