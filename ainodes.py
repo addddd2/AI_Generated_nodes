@@ -5,6 +5,7 @@ import torch.nn.functional as F
 import random
 import cv2
 import numpy as np
+import json
 
 class ImageScaleToTotalPixelsRound64:
     upscale_methods = ["bilinear", "nearest-exact", "area", "bicubic", "lanczos"]
@@ -910,6 +911,177 @@ class LTXVLatentConcat:
         return (_ltxv_concat_latents(latents),)
 
 
+
+class DiTLatentTileSplit:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent_image": ("LATENT",),
+                # Коэффициент апскейла пикселей после декодирования. 
+                # Если латент 64x64 (512px) и апскейл 4x, итог 2048px. VAE scale = 8. Итого 8 * 4 = 32.
+                "upscale_factor": ("INT", {"default": 4, "min": 1, "max": 8, "step": 1}),
+            }
+        }
+    
+    RETURN_TYPES = ("LATENT", "STRING")
+    RETURN_NAMES = ("latent_tiles", "offsets_json")
+    FUNCTION = "split"
+    CATEGORY = "DiT/Tiling"
+
+    def split(self, latent_image, upscale_factor):
+        samples = latent_image["samples"]
+        B, C, H, W = samples.shape
+        
+        chunk_size = 64 # 512px / 8 = 64 (размер куска в латентном пространстве)
+        orig_H, orig_W = H, W
+        
+        # Если исходник меньше 64x64, делаем reflect padding, чтобы избежать ошибок срезов
+        if H < chunk_size:
+            samples = F.pad(samples, (0, 0, 0, chunk_size - H), mode='reflect')
+            H = chunk_size
+        if W < chunk_size:
+            samples = F.pad(samples, (0, chunk_size - W, 0, 0), mode='reflect')
+            W = chunk_size
+            
+        # Вычисление количества тайлов и шага (автоматический расчет нахлеста)
+        # Мы гарантируем шаг >= 32 (то есть нахлест <= 50%), чтобы маски не перекрывали сами себя
+        if H > chunk_size:
+            N_h = math.ceil((H - chunk_size) / 32) + 1
+            step_h = (H - chunk_size) / (N_h - 1)
+        else:
+            N_h = 1
+            step_h = 0
+            
+        if W > chunk_size:
+            N_w = math.ceil((W - chunk_size) / 32) + 1
+            step_w = (W - chunk_size) / (N_w - 1)
+        else:
+            N_w = 1
+            step_w = 0
+            
+        tiles = []
+        for i in range(N_h):
+            for j in range(N_w):
+                y = int(round(i * step_h))
+                x = int(round(j * step_w))
+                
+                # Защита от выхода за границы
+                if y + chunk_size > H: y = H - chunk_size
+                if x + chunk_size > W: x = W - chunk_size
+                    
+                tiles.append((y, x))
+                
+        # Нарезка латентов
+        latent_tiles = []
+        for y, x in tiles:
+            tile = samples[:, :, y:y+chunk_size, x:x+chunk_size]
+            latent_tiles.append(tile)
+            
+        # Объединяем все куски в один большой батч
+        latent_tiles_tensor = torch.cat(latent_tiles, dim=0)
+        
+        # Вычисление нахлеста для маски склейки
+        overlap_y_latent = chunk_size - step_h if N_h > 1 else 0
+        overlap_x_latent = chunk_size - step_w if N_w > 1 else 0
+        
+        pixel_scale = 8 * upscale_factor # 8 (VAE) * upscale_factor
+        overlap_y_px = int(round(overlap_y_latent * pixel_scale))
+        overlap_x_px = int(round(overlap_x_latent * pixel_scale))
+        
+        # Формирование JSON со смещениями в пиксельном пространстве апскейлнутого изображения
+        offsets = []
+        for y, x in tiles:
+            offsets.append({
+                "y": int(y * pixel_scale),
+                "x": int(x * pixel_scale)
+            })
+            
+        json_data = {
+            "tiles": offsets,
+            "overlap_y": overlap_y_px,
+            "overlap_x": overlap_x_px,
+            "chunk_size_px": chunk_size * pixel_scale, # Должно быть 2048
+            "image_size_px": {"h": orig_H * pixel_scale, "w": orig_W * pixel_scale}
+        }
+        
+        return ({"samples": latent_tiles_tensor}, json.dumps(json_data))
+
+
+class DiTImagesTileMerge:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",), # Ожидается батч [N, H, W, C]
+                "offsets_json": ("STRING", {"multiline": False, "forceInput": True}),
+            }
+        }
+        
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("merged_image",)
+    FUNCTION = "merge"
+    CATEGORY = "DiT/Tiling"
+
+    def merge(self, images, offsets_json):
+        N, H, W, C = images.shape
+        
+        data = json.loads(offsets_json)
+        offsets = data["tiles"]
+        overlap_y = data["overlap_y"]
+        overlap_x = data["overlap_x"]
+        out_H = data["image_size_px"]["h"]
+        out_W = data["image_size_px"]["w"]
+        
+        num_tiles = len(offsets)
+        if N % num_tiles != 0:
+            raise ValueError(f"Ошибка батча: получено {N} картинок, но тайлов {num_tiles}. Убедитесь, что склеивается один полный набор.")
+            
+        B = N // num_tiles
+        images = images.view(B, num_tiles, H, W, C)
+        
+        # Генерация 1D линейных масок для плавного затухания
+        def get_mask(size, blend_size):
+            mask = torch.ones(size, dtype=images.dtype, device=images.device)
+            if blend_size > 0:
+                bs = min(blend_size, size)
+                ramp = torch.linspace(0, 1, bs, dtype=images.dtype, device=images.device)
+                mask[:bs] = ramp
+                mask[-bs:] = ramp.flip(0)
+            return mask
+
+        mask_y = get_mask(H, overlap_y)
+        mask_x = get_mask(W, overlap_x)
+        
+        # Создание 2D маски
+        mask_2d = mask_y.unsqueeze(1) * mask_x.unsqueeze(0)
+        mask_2d = mask_2d.unsqueeze(-1) # [H, W, 1] для broadcasting с картинкой
+        
+        out_images = []
+        for b in range(B):
+            out_image = torch.zeros((out_H, out_W, C), dtype=images.dtype, device=images.device)
+            out_weights = torch.zeros((out_H, out_W), dtype=images.dtype, device=images.device)
+            
+            for i, offset in enumerate(offsets):
+                y = offset["y"]
+                x = offset["x"]
+                
+                img = images[b, i]
+                
+                # Накладываем с учетом весов маски
+                out_image[y:y+H, x:x+W] += img * mask_2d
+                out_weights[y:y+H, x:x+W] += mask_2d.squeeze(-1)
+                
+            # Избегаем деления на ноль и нормализуем яркость
+            out_weights = torch.clamp(out_weights, min=1e-6)
+            out_image = out_image / out_weights.unsqueeze(-1)
+            out_images.append(out_image)
+            
+        out_images = torch.stack(out_images)
+        return (out_images,)
+
+
+
 NODE_CLASS_MAPPINGS = {
     "ImageScaleToTotalPixelsRound64": ImageScaleToTotalPixelsRound64,
     "ImageBlendLighter": ImageBlendLighter,
@@ -929,4 +1101,6 @@ NODE_CLASS_MAPPINGS = {
     "RandomDecreasing01Sequence": RandomDecreasing01Sequence,
     "LTXVLatentTrim": LTXVLatentTrim,
     "LTXVLatentConcat": LTXVLatentConcat,
+    "DiTLatentTileSplit": DiTLatentTileSplit,
+    "DiTImagesTileMerge": DiTImagesTileMerge,
 }
