@@ -912,7 +912,7 @@ class LTXVLatentConcat:
 
 
 
-class DiTLatentTileSplit:
+class PiDLatentTileSplit:
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -927,7 +927,7 @@ class DiTLatentTileSplit:
     RETURN_TYPES = ("LATENT", "STRING")
     RETURN_NAMES = ("latent_tiles", "offsets_json")
     FUNCTION = "split"
-    CATEGORY = "DiT/Tiling"
+    CATEGORY = "PiD/Tiling"
 
     def split(self, latent_image, upscale_factor):
         samples = latent_image["samples"]
@@ -947,14 +947,14 @@ class DiTLatentTileSplit:
         # Вычисление количества тайлов и шага (автоматический расчет нахлеста)
         # Мы гарантируем шаг >= 32 (то есть нахлест <= 50%), чтобы маски не перекрывали сами себя
         if H > chunk_size:
-            N_h = math.ceil((H - chunk_size) / 32) + 1
+            N_h = math.ceil((H - chunk_size) / 56) + 1
             step_h = (H - chunk_size) / (N_h - 1)
         else:
             N_h = 1
             step_h = 0
             
         if W > chunk_size:
-            N_w = math.ceil((W - chunk_size) / 32) + 1
+            N_w = math.ceil((W - chunk_size) / 56) + 1
             step_w = (W - chunk_size) / (N_w - 1)
         else:
             N_w = 1
@@ -1008,7 +1008,7 @@ class DiTLatentTileSplit:
         return ({"samples": latent_tiles_tensor}, json.dumps(json_data))
 
 
-class DiTImagesTileMerge:
+class PiDImagesTileMerge:
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -1021,7 +1021,7 @@ class DiTImagesTileMerge:
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("merged_image",)
     FUNCTION = "merge"
-    CATEGORY = "DiT/Tiling"
+    CATEGORY = "PiD/Tiling"
 
     def merge(self, images, offsets_json):
         N, H, W, C = images.shape
@@ -1097,7 +1097,7 @@ class LatentBatchToLatentList:
     RETURN_TYPES = ("LATENT",)
     OUTPUT_IS_LIST = (True,)  # Говорим ComfyUI, что возвращаем массив латентов
     FUNCTION = "split"
-    CATEGORY = "DiT/Utils"
+    CATEGORY = "PiD/Utils"
 
     def split(self, latents):
         samples = latents["samples"]
@@ -1133,7 +1133,7 @@ class LatentListToLatentBatch:
     RETURN_TYPES = ("LATENT",)
     INPUT_IS_LIST = True  # Принимаем список входов
     FUNCTION = "merge"
-    CATEGORY = "DiT/Utils"
+    CATEGORY = "PiD/Utils"
 
     def merge(self, latents):
         # latents — это список (или кортеж) из нескольких LATENT объектов
@@ -1203,8 +1203,8 @@ NODE_CLASS_MAPPINGS = {
     "RandomDecreasing01Sequence": RandomDecreasing01Sequence,
     "LTXVLatentTrim": LTXVLatentTrim,
     "LTXVLatentConcat": LTXVLatentConcat,
-    "DiTLatentTileSplit": DiTLatentTileSplit,
-    "DiTImagesTileMerge": DiTImagesTileMerge,
+    "PiDLatentTileSplit": PiDLatentTileSplit,
+    "PiDImagesTileMerge": PiDImagesTileMerge,
     "LatentBatchToLatentList": LatentBatchToLatentList,
     "LatentListToLatentBatch": LatentListToLatentBatch,
 }
