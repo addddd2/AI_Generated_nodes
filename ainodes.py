@@ -921,6 +921,7 @@ class PiDLatentTileSplit:
                 # Коэффициент апскейла пикселей после декодирования. 
                 # Если латент 64x64 (512px) и апскейл 4x, итог 2048px. VAE scale = 8. Итого 8 * 4 = 32.
                 "upscale_factor": ("INT", {"default": 4, "min": 1, "max": 8, "step": 1}),
+                "vae_type": (["flux1", "flux2"],),
             }
         }
     
@@ -929,11 +930,18 @@ class PiDLatentTileSplit:
     FUNCTION = "split"
     CATEGORY = "PiD/Tiling"
 
-    def split(self, latent_image, upscale_factor):
+    def split(self, latent_image, upscale_factor, vae_type):
         samples = latent_image["samples"]
         B, C, H, W = samples.shape
         
-        chunk_size = 64 # 512px / 8 = 64 (размер куска в латентном пространстве)
+        if vae_type == "flux1":
+            vae_step = 8
+            step_over = 56
+        else:
+            vae_step = 16
+            step_over = 28
+        
+        chunk_size = 512 // vae_step # 512px / 8 = 64 (размер куска в латентном пространстве)
         orig_H, orig_W = H, W
         
         # Если исходник меньше 64x64, делаем reflect padding, чтобы избежать ошибок срезов
@@ -947,14 +955,14 @@ class PiDLatentTileSplit:
         # Вычисление количества тайлов и шага (автоматический расчет нахлеста)
         # Мы гарантируем шаг >= 32 (то есть нахлест <= 50%), чтобы маски не перекрывали сами себя
         if H > chunk_size:
-            N_h = math.ceil((H - chunk_size) / 56) + 1
+            N_h = math.ceil((H - chunk_size) / step_over) + 1
             step_h = (H - chunk_size) / (N_h - 1)
         else:
             N_h = 1
             step_h = 0
             
         if W > chunk_size:
-            N_w = math.ceil((W - chunk_size) / 56) + 1
+            N_w = math.ceil((W - chunk_size) / step_over) + 1
             step_w = (W - chunk_size) / (N_w - 1)
         else:
             N_w = 1
@@ -985,7 +993,7 @@ class PiDLatentTileSplit:
         overlap_y_latent = chunk_size - step_h if N_h > 1 else 0
         overlap_x_latent = chunk_size - step_w if N_w > 1 else 0
         
-        pixel_scale = 8 * upscale_factor # 8 (VAE) * upscale_factor
+        pixel_scale = vae_step * upscale_factor # 8 (VAE) * upscale_factor
         overlap_y_px = int(round(overlap_y_latent * pixel_scale))
         overlap_x_px = int(round(overlap_x_latent * pixel_scale))
         
