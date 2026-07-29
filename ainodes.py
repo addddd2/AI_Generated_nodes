@@ -921,7 +921,7 @@ class PiDLatentTileSplit:
                 # Коэффициент апскейла пикселей после декодирования. 
                 # Если латент 64x64 (512px) и апскейл 4x, итог 2048px. VAE scale = 8. Итого 8 * 4 = 32.
                 "upscale_factor": ("INT", {"default": 4, "min": 1, "max": 8, "step": 1}),
-                "vae_type": (["flux1", "flux2"],),
+                "vae_type": (["flux1", "flux2","qwen"],),
             }
         }
     
@@ -932,25 +932,39 @@ class PiDLatentTileSplit:
 
     def split(self, latent_image, upscale_factor, vae_type):
         samples = latent_image["samples"]
-        B, C, H, W = samples.shape
+        if vae_type == "qwen":
+            B, C, _, H, W = samples.shape
+        else:
+            B, C, H, W = samples.shape
         
         if vae_type == "flux1":
             vae_step = 8
             step_over = 56
-        else:
+        elif vae_type == "flux2":
             vae_step = 16
             step_over = 28
+        else:
+            vae_step = 8
+            step_over = 56
         
         chunk_size = 512 // vae_step # 512px / 8 = 64 (размер куска в латентном пространстве)
         orig_H, orig_W = H, W
         
         # Если исходник меньше 64x64, делаем reflect padding, чтобы избежать ошибок срезов
-        if H < chunk_size:
-            samples = F.pad(samples, (0, 0, 0, chunk_size - H), mode='reflect')
-            H = chunk_size
-        if W < chunk_size:
-            samples = F.pad(samples, (0, chunk_size - W, 0, 0), mode='reflect')
-            W = chunk_size
+        if vae_type == "qwen":
+            if H < chunk_size:
+                samples = F.pad(samples, (0, 0, 0, 0, chunk_size - H), mode='reflect')
+                H = chunk_size
+            if W < chunk_size:
+                samples = F.pad(samples, (0, chunk_size - W, 0, 0, 0), mode='reflect')
+                W = chunk_size
+        else:
+            if H < chunk_size:
+                samples = F.pad(samples, (0, 0, 0, chunk_size - H), mode='reflect')
+                H = chunk_size
+            if W < chunk_size:
+                samples = F.pad(samples, (0, chunk_size - W, 0, 0), mode='reflect')
+                W = chunk_size
             
         # Вычисление количества тайлов и шага (автоматический расчет нахлеста)
         # Мы гарантируем шаг >= 32 (то есть нахлест <= 50%), чтобы маски не перекрывали сами себя
@@ -982,9 +996,15 @@ class PiDLatentTileSplit:
                 
         # Нарезка латентов
         latent_tiles = []
-        for y, x in tiles:
-            tile = samples[:, :, y:y+chunk_size, x:x+chunk_size]
-            latent_tiles.append(tile)
+        
+        if vae_type == "qwen":
+            for y, x in tiles:
+                tile = samples[:, :, :, y:y+chunk_size, x:x+chunk_size]
+                latent_tiles.append(tile)
+        else:
+            for y, x in tiles:
+                tile = samples[:, :, y:y+chunk_size, x:x+chunk_size]
+                latent_tiles.append(tile)
             
         # Объединяем все куски в один большой батч
         latent_tiles_tensor = torch.cat(latent_tiles, dim=0)
