@@ -36,6 +36,55 @@ class ImageScaleToTotalPixelsRound64:
         s = s.movedim(1,-1)
         return (s,)
 
+class ImageScaleTotalMegapixelsCropRound:
+    upscale_methods = ["bilinear", "nearest-exact", "area", "bicubic", "lanczos"]
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "upscale_method": (s.upscale_methods,),
+                "megapixels": ("FLOAT", {"default": 5.63, "min": 0.01, "max": 16.0, "step": 0.01}),
+                "multiplier": ({"default": 64, "minimum": 8, "maximum": 64, "step": 8},),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "upscale"
+    CATEGORY = "custom_node_experiments"
+
+    def upscale(self, image, upscale_method, megapixels, multiplier):
+        samples = image.movedim(-1, 1)
+        batch, channels, height, width = samples.shape
+        total = int(megapixels * 1024 * 1024)
+
+        scale_by = math.sqrt(total / (height * width))
+        target_w = round(width * scale_by)
+        target_h = round(height * scale_by)
+
+        final_w = (target_w // multiplier) * multiplier
+        final_h = (target_h // multiplier) * multiplier
+
+        print(f"Target: {target_w}x{target_h}, Final (rounded): {final_w}x{final_h}, Multiplier: {multiplier}")
+
+        orig_aspect = width / height
+        target_aspect = final_w / final_h
+
+        if orig_aspect > target_aspect:
+            # Original is wider than target aspect. Crop width.
+            new_w = int(height * target_aspect)
+            start_x = (width - new_w) // 2
+            samples = samples[:, :, :, start_x : start_x + new_w]
+        elif orig_aspect < target_aspect:
+            # Original is taller than target aspect. Crop height.
+            new_h = int(width / target_aspect)
+            start_y = (height - new_h) // 2
+            samples = samples[:, :, start_y : start_y + new_h, :]
+
+        s = comfy.utils.common_upscale(samples, final_w, final_h, upscale_method, "disabled")
+        s = s.movedim(1, -1)
+        return (s,)
 class ImageBlendLighter:
     @classmethod
     def INPUT_TYPES(s):
