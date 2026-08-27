@@ -1263,6 +1263,7 @@ class LatentListToLatentBatch:
 
 NODE_CLASS_MAPPINGS = {
     "ImageScaleToTotalPixelsRound64": ImageScaleToTotalPixelsRound64,
+    "ImageScaleTotalMegapixelsCropRound": ImageScaleTotalMegapixelsCropRound,
     "ImageBlendLighter": ImageBlendLighter,
     "ImageOffset": ImageOffset,
     "RGBtoRYGCBM": RGBtoRYGCBM,
