@@ -46,7 +46,7 @@ class ImageScaleTotalMegapixelsCropRound:
                 "image": ("IMAGE",),
                 "upscale_method": (s.upscale_methods,),
                 "megapixels": ("FLOAT", {"default": 5.63, "min": 0.01, "max": 16.0, "step": 0.01}),
-                "multiplier": ({"default": 64, "minimum": 8, "maximum": 64, "step": 8},),
+                "multiplier": ("INT", {"default": 32, "min": 8, "max": 64, "step": 8},),
             }
         }
 
