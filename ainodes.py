@@ -1259,6 +1259,358 @@ class LatentListToLatentBatch:
         return (result,)
 
 
+import re
+import torch
+
+
+class LatentPermute:
+    """
+    Меняет порядок измерений у LATENT["samples"] с помощью torch.permute.
+
+    Порядок задаётся строкой, например:
+        0,2,3,1
+        b,h,w,c
+        reverse
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent": ("LATENT",),
+
+                "dims": ("STRING", {
+                    "multiline": True,
+                    "default": "0,1,2,3",
+                    "tooltip": (
+                        "Аргументы для torch.permute. "
+                        "Примеры: 0,2,3,1 | b,h,w,c | reverse"
+                    ),
+                }),
+
+                "contiguous": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": (
+                        "Сделать тензор непрерывным в памяти после permute. "
+                        "Обычно лучше оставить включённым."
+                    ),
+                }),
+            },
+
+            "optional": {
+                "permute_noise_mask": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": (
+                        "Если в LATENT есть noise_mask и у него такое же число измерений, "
+                        "применить к нему тот же самый permute."
+                    ),
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+
+    FUNCTION = "permute"
+    CATEGORY = "latent/advanced"
+    OUTPUT_NODE = False
+
+    DESCRIPTION = "Переставляет измерения у latent-тензора через torch.permute."
+
+    # Слова, которые можно игнорировать, если пользователь написал что-то вроде:
+    # torch.permute(0, 2, 3, 1)
+    _IGNORED_WORDS = {
+        "permute",
+        "torch",
+        "latent",
+        "samples",
+        "dims",
+        "dimension",
+        "dimensions",
+        "args",
+        "arguments",
+        "order",
+    }
+
+    @staticmethod
+    def _resolve_name(name: str, ndim: int) -> int:
+        """
+        Преобразует символьные обозначения измерений в индексы.
+
+        Поддерживаются удобные варианты:
+            4D latent: b,c,h,w
+            5D latent: b,c,d,h,w
+        """
+
+        name = name.lower()
+
+        aliases = {
+            # Например, для тензора вида [C, H, W]
+            3: {
+                "b": 0, "batch": 0, "n": 0,
+                "c": 0, "channel": 0, "channels": 0,
+                "h": 1, "height": 1, "y": 1,
+                "w": 2, "width": 2, "x": 2,
+            },
+
+            # Обычный ComfyUI latent: [B, C, H, W]
+            4: {
+                "b": 0, "batch": 0, "n": 0,
+                "c": 1, "channel": 1, "channels": 1,
+                "h": 2, "height": 2, "y": 2,
+                "w": 3, "width": 3, "x": 3,
+            },
+
+            # Например, видео/объёмный latent: [B, C, D, H, W]
+            5: {
+                "b": 0, "batch": 0, "n": 0,
+                "c": 1, "channel": 1, "channels": 1,
+                "d": 2, "depth": 2, "z": 2,
+                "h": 3, "height": 3, "y": 3,
+                "w": 4, "width": 4, "x": 4,
+            },
+        }
+
+        if ndim in aliases and name in aliases[ndim]:
+            return aliases[ndim][name]
+
+        # Запасной вариант для нестандартных размерностей.
+        if name in {"b", "batch", "n"}:
+            return 0
+
+        if name in {"c", "channel", "channels"}:
+            return 1 if ndim >= 4 else 0
+
+        if name in {"d", "depth", "z"} and ndim >= 3:
+            return 2
+
+        if name in {"h", "height", "y"} and ndim >= 2:
+            return ndim - 2
+
+        if name in {"w", "width", "x"} and ndim >= 1:
+            return ndim - 1
+
+        raise ValueError(
+            f"Не удалось распознать измерение {name!r} для тензора с {ndim} измерениями. "
+            "Используй числовые индексы, например: 0,2,3,1."
+        )
+
+    @classmethod
+    def _parse_dims(cls, text, ndim: int):
+        """
+        Парсит строку в tuple измерений для torch.permute.
+
+        Поддерживаются примеры:
+            "0,1,2,3"
+            "[0, 2, 3, 1]"
+            "b,h,w,c"
+            "permute(0,2,3,1)"
+            "reverse"
+            "-1,-2,-3,-4"
+        """
+
+        if text is None:
+            raise ValueError("Поле dims не может быть пустым.")
+
+        s = str(text).strip()
+        if not s:
+            raise ValueError("Поле dims не может быть пустым.")
+
+        # Поддержка вариантов вроде:
+        # dims=0,1,2,3
+        if "=" in s:
+            s = s.split("=", 1)[1]
+
+        # Поддержка вариантов вроде:
+        # permute(0, 2, 3, 1)
+        m = re.search(r"\((.*)\)", s, flags=re.S)
+        if m:
+            s = m.group(1)
+
+        # Можно писать комментарии после #:
+        # 0,2,3,1  # channels last
+        if "#" in s:
+            s = s.split("#", 1)[0]
+
+        # Убираем лишние символы по краям.
+        s = s.strip(" \t\r\n\"'`[](){}<>")
+
+        low = s.strip().lower()
+
+        # Специальные короткие режимы.
+        if low in {"reverse", "reversed", "invert", "inverted"}:
+            return tuple(reversed(range(ndim)))
+
+        if low in {"identity", "same", "original", "none"}:
+            return tuple(range(ndim))
+
+        # Достаём числа и слова.
+        # Например из "0, 2, 3, 1" получится ["0", "2", "3", "1"].
+        # Из "b,h,w,c" получится ["b", "h", "w", "c"].
+        tokens = re.findall(r"[+-]?\d+|[A-Za-z_][A-Za-z0-9_]*", s)
+
+        parts = []
+        for tok in tokens:
+            if tok.lower() in cls._IGNORED_WORDS:
+                continue
+            parts.append(tok)
+
+        if not parts:
+            raise ValueError(
+                f"Не удалось найти порядок измерений в строке: {text!r}. "
+                "Пример: 0,2,3,1"
+            )
+
+        dims = []
+
+        for p in parts:
+            if re.fullmatch(r"[+-]?\d+", p):
+                d = int(p)
+            else:
+                d = cls._resolve_name(p, ndim)
+
+            # Поддержка отрицательных индексов.
+            if d < 0:
+                d += ndim
+
+            if d < 0 or d >= ndim:
+                raise ValueError(
+                    f"Измерение {p!r} после нормализации равно {d}, "
+                    f"но допустимый диапазон для тензора с {ndim} измерениями: "
+                    f"0..{ndim - 1}."
+                )
+
+            dims.append(d)
+
+        if len(dims) != ndim:
+            raise ValueError(
+                f"Для torch.permute нужно указать ровно {ndim} измерений, "
+                f"а распознано {len(dims)}: {dims}. "
+                f"Исходная строка: {text!r}."
+            )
+
+        if len(set(dims)) != len(dims):
+            raise ValueError(
+                f"Измерения в permute должны быть уникальными. Получено: {dims}."
+            )
+
+        return tuple(dims)
+
+    def permute(self, latent, dims, contiguous=True, permute_noise_mask=False):
+        if not isinstance(latent, dict):
+            raise ValueError("Ожидался LATENT в виде словаря.")
+
+        if "samples" not in latent or not torch.is_tensor(latent["samples"]):
+            raise ValueError("В LATENT отсутствует ключ 'samples' с тензором.")
+
+        samples = latent["samples"]
+
+        perm = self._parse_dims(dims, samples.ndim)
+
+        # Копируем словарь, чтобы не менять входной объект напрямую.
+        out = dict(latent)
+
+        out["samples"] = samples.permute(*perm)
+
+        if contiguous:
+            out["samples"] = out["samples"].contiguous()
+
+        if permute_noise_mask and "noise_mask" in out:
+            mask = out["noise_mask"]
+
+            if torch.is_tensor(mask):
+                if mask.ndim != samples.ndim:
+                    raise ValueError(
+                        f"noise_mask имеет {mask.ndim} измерений, "
+                        f"а samples имеет {samples.ndim} измерений. "
+                        "Нельзя применить один и тот же permute."
+                    )
+
+                out["noise_mask"] = mask.permute(*perm)
+
+                if contiguous:
+                    out["noise_mask"] = out["noise_mask"].contiguous()
+
+        return (out,)
+
+class LatentConcatDim:
+    """
+    Склеивает два LATENT по выбранному измерению.
+
+    Например, для 5D-латента [B, C, T, H, W]:
+    dim=2 склеит по T/frames.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent_a": ("LATENT",),
+                "latent_b": ("LATENT",),
+                "dim": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 5,
+                    "step": 1,
+                    "tooltip": "Измерение, по которому склеивать тензоры."
+                }),
+                "contiguous": ("BOOLEAN", {
+                    "default": True,
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    FUNCTION = "concat"
+    CATEGORY = "latent/advanced"
+    OUTPUT_NODE = False
+
+    def concat(self, latent_a, latent_b, dim, contiguous=True):
+        if not isinstance(latent_a, dict) or "samples" not in latent_a:
+            raise ValueError("latent_a не содержит samples")
+
+        if not isinstance(latent_b, dict) or "samples" not in latent_b:
+            raise ValueError("latent_b не содержит samples")
+
+        a = latent_a["samples"]
+        b = latent_b["samples"]
+
+        if a.ndim != b.ndim:
+            raise ValueError(
+                f"У латентов разное число измерений: {a.ndim} и {b.ndim}."
+            )
+
+        ndim = a.ndim
+
+        if dim < 0:
+            dim += ndim
+
+        if dim < 0 or dim >= ndim:
+            raise ValueError(
+                f"dim={dim} вне диапазона для {ndim} измерений."
+            )
+
+        # Все измерения, кроме склеиваемого, должны совпадать.
+        for i, (sa, sb) in enumerate(zip(a.shape, b.shape)):
+            if i == dim:
+                continue
+            if sa != sb:
+                raise ValueError(
+                    f"Нельзя склеить латенты: измерение {i} отличается: {sa} != {sb}. "
+                    f"Полные формы: {tuple(a.shape)} и {tuple(b.shape)}."
+                )
+
+        out = dict(latent_a)
+        out["samples"] = torch.cat([a, b], dim=dim)
+
+        if contiguous:
+            out["samples"] = out["samples"].contiguous()
+
+        print(f"[LatentConcatDim] dim={dim}, output shape: {tuple(out['samples'].shape)}")
+
+        return (out,)
+
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1285,4 +1637,6 @@ NODE_CLASS_MAPPINGS = {
     "PiDImagesTileMerge": PiDImagesTileMerge,
     "LatentBatchToLatentList": LatentBatchToLatentList,
     "LatentListToLatentBatch": LatentListToLatentBatch,
+    "LatentPermute": LatentPermute,
+    "LatentConcatDim":LatentConcatDim,
 }
