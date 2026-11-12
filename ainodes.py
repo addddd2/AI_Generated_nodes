@@ -1611,6 +1611,106 @@ class LatentConcatDim:
 
         return (out,)
 
+import torch
+import numpy as np
+
+class RadialGradientMaskNode:
+    """
+    Создает маску с радиальным градиентом для удаления виньетирования.
+    
+    Параметры:
+        width: Ширина выходной маски (int).
+        height: Высота выходной маски (int).
+        start_ratio: Доля от половины диагонали, где начинается градиент (0.0 = центр, 1.0 = угол). 
+                     Значения < 0 будут обрезаны до 0.
+        end_ratio: Доля от half-diagonal, где заканчивается градиент (полная непрозрачность/единица).
+                   Если end_ratio <= start_ratio, то будет создан резкий переход или сплошная маска.
+    """
+    
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "width": ("INT", {"default": 512, "min": 1, "max": 8192}),
+                "height": ("INT", {"default": 512, "min": 1, "max": 8192}),
+                "start_ratio": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.01}),
+                "end_ratio": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.5, "step": 0.01}),
+            }
+        }
+
+    RETURN_TYPES = ("MASK",)
+    FUNCTION = "create_mask"
+    CATEGORY = "image/mask"
+    TITLE = "Radial Gradient Mask"
+
+    def create_mask(self, width, height, start_ratio, end_ratio):
+        # Определяем устройство (GPU если доступно, иначе CPU)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+        # Создаем координатную сетку
+        y_coords = torch.linspace(-1, 1, steps=height, device=device)
+        x_coords = torch.linspace(-1, 1, steps=width, device=device)
+        
+        # Meshgrid: shape [H, W]
+        yy, xx = torch.meshgrid(y_coords, x_coords, indexing='ij')
+        
+        # Вычисляем расстояние от центра (0,0) в нормализованных координатах [-1, 1]
+        dist = torch.sqrt(xx**2 + yy**2)
+        
+        # Нормализация расстояния относительно половины диагонали единичного квадрата?
+        # Нет, мы хотим привязать к реальной геометрии изображения.
+        # Максимальное возможное расстояние от центра до угла при normalization -1..1 равно sqrt(2) ~ 1.414
+        # Но пользователь хочет доли от ДИАГОНАЛИ ИЗОБРАЖЕНИЯ.
+        
+        # Пересчитаем логику:
+        # Диагональ D = sqrt(W^2 + H^2)
+        # Половина диагоны Half_D = D / 2
+        # Расстояние от центра до пикселя (x,y) в пикселях:
+        # px_dist = sqrt((x_center - x)^2 + (y_center - y)^2)
+        
+        # Более простой подход через нормализацию координат:
+        # Пусть u = x/W, v = y/H -> диапазон [0,1]. Центр (0.5, 0.5).
+        # Или используем центрированные координаты в пикселях:
+        cx = width / 2.0
+        cy = height / 2.0
+        
+        # Координаты в пикселях
+        grid_y, grid_x = torch.meshgrid(
+            torch.arange(height, dtype=torch.float32, device=device),
+            torch.arange(width, dtype=torch.float32, device=device),
+            indexing='ij'
+        )
+        
+        # Расстояние от центра в пикселях
+        pixel_dist = torch.sqrt((grid_x - cx)**2 + (grid_y - cy)**2)
+        
+        # Длина половины диагонали в пикселях
+        half_diagonal = torch.tensor(np.sqrt(cx**2 + cy**2), dtype=torch.float32, device=device)
+        
+        # Нормализированное расстояние: 0 в центре, 1 в углу (если бы это был квадрат)
+        # Для прямоугольника: значение > 1 возможно за пределами углов? 
+        # Нет, максимальное расстояние от центра до любой точки внутри прямоугольника 
+        # находится именно в углу и равно half_diagonal.
+        # Следовательно, normalized_dist будет в диапазоне [0, 1] для всех точек внутри изображения.
+        
+        normalized_dist = pixel_dist / half_diagonal
+        
+        # Применяем линейную интерполяцию между start_ratio и end_ratio
+        # Формула: value = clamp((dist - start) / (end - start), 0, 1)
+        
+        diff = end_ratio - start_ratio
+        
+        if abs(diff) < 1e-6:
+            # Избегаем деления на ноль. Если старт == финиш, делаем жесткий порог
+            mask = (normalized_dist >= start_ratio).to(torch.float32)
+        else:
+            linear_val = (normalized_dist - start_ratio) / diff
+            mask = torch.clamp(linear_val, min=0.0, max=1.0)
+            
+        # Добавляем размер батча (ComfyUI ожидает MASK как [B, H, W])
+        mask = mask.unsqueeze(0)
+        
+        return (mask,)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1639,4 +1739,5 @@ NODE_CLASS_MAPPINGS = {
     "LatentListToLatentBatch": LatentListToLatentBatch,
     "LatentPermute": LatentPermute,
     "LatentConcatDim":LatentConcatDim,
+    "RadialGradientMask": RadialGradientMaskNode,
 }
