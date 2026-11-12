@@ -1711,6 +1711,122 @@ class RadialGradientMaskNode:
         mask = mask.unsqueeze(0)
         
         return (mask,)
+        
+import torch
+
+try:
+    from comfy.utils import common_upscale  # родной ресайз ComfyUI (lanczos)
+except Exception:
+    common_upscale = None
+
+
+def _resize(img: torch.Tensor, width: int, height: int) -> torch.Tensor:
+    """[H, W, C] -> [height, width, C]"""
+    h, w = img.shape[0], img.shape[1]
+    if (w, h) == (width, height):
+        return img
+    x = img.movedim(-1, 0).unsqueeze(0)  # [1, C, H, W]
+    if common_upscale is not None:
+        x = common_upscale(x, width, height, "lanczos", "disabled")
+    else:  # fallback, если comfy.utils недоступен
+        x = torch.nn.functional.interpolate(
+            x, size=(height, width), mode="bicubic", antialias=True
+        )
+    return x[0].movedim(0, -1)
+
+
+def _match_channels(a: torch.Tensor, b: torch.Tensor):
+    """Приводит оба кадра к одному числу каналов (gray / RGB / RGBA)."""
+    if a.shape[-1] == b.shape[-1]:
+        return a, b
+    target = max(a.shape[-1], b.shape[-1])
+
+    def fix(t):
+        c = t.shape[-1]
+        if c == 1 and target >= 3:
+            t, c = t.repeat(1, 1, 3), 3
+        if c == 3 and target == 4:
+            alpha = torch.ones(*t.shape[:-1], 1, dtype=t.dtype, device=t.device)
+            t, c = torch.cat((t, alpha), dim=-1), 4
+        if c < target:
+            pad = torch.zeros(*t.shape[:-1], target - c, dtype=t.dtype, device=t.device)
+            t = torch.cat((t, pad), dim=-1)
+        return t[..., :target]
+
+    return fix(a), fix(b)
+
+
+def _gap(height, width, channels, color, ref):
+    value = {"black": 0.0, "white": 1.0, "gray": 0.5}[color]
+    g = torch.full((height, width, channels), value, dtype=ref.dtype, device=ref.device)
+    if channels == 4:
+        g[..., 3] = 1.0
+    return g
+
+
+class ImageJoin:
+    """Склейка двух изображений: слева направо или сверху вниз."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image1": ("IMAGE",),
+                "image2": ("IMAGE",),
+                "direction": (["horizontal", "vertical"], {"default": "horizontal"}),
+                "match_size": (["larger", "smaller"], {"default": "larger"}),
+            },
+            "optional": {
+                "gap": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 1}),
+                "gap_color": (["black", "white", "gray"], {"default": "black"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "join"
+    CATEGORY = "image"
+
+    def join(self, image1, image2, direction, match_size, gap=0, gap_color="black"):
+        n = max(image1.shape[0], image2.shape[0])
+        results = []
+
+        for i in range(n):
+            # попарная склейка батчей; короткий батч переиспользует последний кадр
+            a = image1[min(i, image1.shape[0] - 1)]
+            b = image2[min(i, image2.shape[0] - 1)]
+            a, b = _match_channels(a, b)
+
+            h1, w1 = a.shape[0], a.shape[1]
+            h2, w2 = b.shape[0], b.shape[1]
+            c = a.shape[-1]
+
+            if direction == "horizontal":
+                # выравниваем по высоте, ширины пересчитываем пропорционально
+                t = max(h1, h2) if match_size == "larger" else min(h1, h2)
+                a = _resize(a, max(1, round(w1 * t / h1)), t)
+                b = _resize(b, max(1, round(w2 * t / h2)), t)
+                parts = [a, b]
+                if gap > 0:
+                    parts.insert(1, _gap(t, gap, c, gap_color, a))
+                out = torch.cat(parts, dim=1)  # склейка по ширине
+            else:
+                # выравниваем по ширине, высоты пересчитываем пропорционально
+                t = max(w1, w2) if match_size == "larger" else min(w1, w2)
+                a = _resize(a, t, max(1, round(h1 * t / w1)))
+                b = _resize(b, t, max(1, round(h2 * t / w2)))
+                parts = [a, b]
+                if gap > 0:
+                    parts.insert(1, _gap(gap, t, c, gap_color, a))
+                out = torch.cat(parts, dim=0)  # склейка по высоте
+
+            results.append(out.clamp(0.0, 1.0))
+
+        if all(r.shape == results[0].shape for r in results):
+            return (torch.stack(results, dim=0),)
+        print("[ImageJoin] Размеры результатов в батче различаются, возвращаю первый кадр.")
+        return (results[0].unsqueeze(0),)
+
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1740,4 +1856,5 @@ NODE_CLASS_MAPPINGS = {
     "LatentPermute": LatentPermute,
     "LatentConcatDim":LatentConcatDim,
     "RadialGradientMask": RadialGradientMaskNode,
+    "ImageJoin": ImageJoin,
 }
