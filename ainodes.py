@@ -1826,6 +1826,38 @@ class ImageJoin:
             return (torch.stack(results, dim=0),)
         print("[ImageJoin] Размеры результатов в батче различаются, возвращаю первый кадр.")
         return (results[0].unsqueeze(0),)
+        
+        
+
+class ImageBrightnessMultiplier:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "factor": ("FLOAT", {
+                    "default": 0.95, 
+                    "min": 0.0001, 
+                    "max": 100.0, 
+                    "step": 0.01,
+                    "round": False
+                }),
+                "mode": (["multiply", "divide"], {"default": "multiply"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "process"
+    CATEGORY = "image/adjustments"
+
+    def process(self, image, factor, mode):
+        if mode == "multiply":
+            result = image * factor
+        else:
+            result = image / factor
+            
+        return (result,)
+
 
 
 
@@ -1857,4 +1889,5 @@ NODE_CLASS_MAPPINGS = {
     "LatentConcatDim":LatentConcatDim,
     "RadialGradientMask": RadialGradientMaskNode,
     "ImageJoin": ImageJoin,
+    "ImageBrightnessMultiplier": ImageBrightnessMultiplier,
 }
