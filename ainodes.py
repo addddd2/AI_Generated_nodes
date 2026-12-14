@@ -1881,6 +1881,17 @@ try:
     from PIL import Image
 except Exception:
     Image = None
+    
+import numpy as np
+import torch
+from PIL import ImageOps, ImageSequence
+
+try:
+    import node_helpers
+    _pillow = node_helpers.pillow          # ретраи для битых/недописанных файлов
+except Exception:
+    _pillow = lambda fn, *a, **kw: fn(*a, **kw)
+    
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 DEFAULT_TYPES = ["easy showAnything", "CLIPTextEncode"]
@@ -2174,20 +2185,60 @@ def _from_api(pr, types, follow_links, include_bypassed):
                           "text": "\n".join(t).strip(), "via": "inputs"})
     return cands
 
+def load_image_tensors(path):
+    """Полный аналог nodes.LoadImage.load_image: EXIF, RGB, alpha->mask, батч кадров."""
+    if Image is None:
+        raise RuntimeError("Pillow недоступен")
+    img = _pillow(Image.open, path)
+    images, masks = [], []
+    w = h = None
+    excluded_formats = ["MPO"]
 
+    for frame in ImageSequence.Iterator(img):
+        frame = _pillow(ImageOps.exif_transpose, frame)
+        if frame.mode == "I":
+            frame = frame.point(lambda x: x * (1 / 255))
+        rgb = frame.convert("RGB")
+        if w is None:
+            w, h = rgb.size
+        if rgb.size != (w, h):          # кадры другого размера пропускаем
+            continue
+        arr = np.array(rgb).astype(np.float32) / 255.0
+        images.append(torch.from_numpy(arr)[None,])
+        if "A" in frame.getbands():
+            m = np.array(frame.getchannel("A")).astype(np.float32) / 255.0
+            m = 1.0 - torch.from_numpy(m)
+        else:
+            m = torch.zeros((64, 64), dtype=torch.float32, device="cpu")
+        masks.append(m.unsqueeze(0))
+
+    if not images:
+        raise ValueError("Не удалось декодировать изображение: %s" % path)
+    if len(images) > 1 and img.format not in excluded_formats:
+        return torch.cat(images, 0), torch.cat(masks, 0), w, h
+    return images[0], masks[0], w, h
+    
+    
 # ---------------------------------------------------------------- node
 class PromptFromImageMetadata:
     CATEGORY = "utils/metadata"
     FUNCTION = "extract"
-    RETURN_TYPES = ("STRING", "STRING", "INT", "STRING")
-    RETURN_NAMES = ("prompt", "all_prompts", "count", "info")
+    RETURN_TYPES = ("STRING", "STRING", "INT", "STRING",
+                    "IMAGE", "MASK", "INT", "INT", "STRING")
+    RETURN_NAMES = ("prompt", "all_prompts", "count", "info",
+                    "image", "mask", "width", "height", "image_path")
     OUTPUT_TOOLTIPS = ("Выбранный промпт",
                        "Все найденные промпты через separator",
                        "Сколько уникальных промптов найдено",
-                       "JSON-отчёт: источник, узлы, id, предупреждения")
-    DESCRIPTION = ("Читает метаданные PNG (prompt/workflow) и достаёт текст из "
-                   "easy showAnything / CLIPTextEncode. Поддерживает несколько "
-                   "узлов, обход связей, выбор по id/индексу.")
+                       "JSON-отчёт: источник, узлы, id, предупреждения",
+                       "Изображение (как из LoadImage)",
+                       "Маска из альфа-канала (инвертированная)",
+                       "Ширина после EXIF-ориентации",
+                       "Высота после EXIF-ориентации",
+                       "Абсолютный путь к файлу")
+    DESCRIPTION = ("LoadImage + извлечение промпта из метаданных PNG "
+                   "(prompt/workflow): easy showAnything / CLIPTextEncode, "
+                   "несколько узлов, обход связей, выбор по id/индексу.")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -2247,17 +2298,34 @@ class PromptFromImageMetadata:
             or list(DEFAULT_TYPES)
 
         info = {"file": os.path.basename(path), "warnings": []}
+
+        # ---------- 1. пиксели ----------
+        try:
+            img_t, mask_t, w, h = load_image_tensors(path)
+        except Exception as e:
+            img_t = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+            mask_t = torch.zeros((1, 64, 64), dtype=torch.float32)
+            w = h = 0
+            info["warnings"].append("image decode error: %s" % e)
+
+        def _out(prompt, all_prompts, count):
+            info["image"] = {"width": w, "height": h,
+                             "batch": int(img_t.shape[0])}
+            return (prompt, all_prompts, count,
+                    json.dumps(info, ensure_ascii=False, indent=2),
+                    img_t, mask_t, w, h, path)
+
+        # ---------- 2. метаданные ----------
         try:
             raw, pr, wf = read_metadata(path)
         except Exception as e:
-            info["warnings"].append("read error: %s" % e)
-            return ("", "", 0, json.dumps(info, ensure_ascii=False, indent=2))
+            info["warnings"].append("metadata read error: %s" % e)
+            return _out("", "", 0)
 
         info["metadata_keys"] = sorted(raw.keys())
         if not pr and not wf:
             info["warnings"].append("В файле нет метаданных ComfyUI "
-                                    "(prompt/workflow). Возможно, картинка "
-                                    "пересохранена/прошла через мессенджер.")
+                                    "(prompt/workflow). Работает как обычный LoadImage.")
 
         order = {"auto": ["workflow", "prompt"],
                  "workflow": ["workflow"],
@@ -2277,7 +2345,6 @@ class PromptFromImageMetadata:
                 break
         info["source"] = used
 
-        # fallback: A1111 parameters
         if not cands:
             params = raw.get("parameters") or raw.get("Parameters")
             if isinstance(params, str) and params.strip():
@@ -2288,12 +2355,10 @@ class PromptFromImageMetadata:
                               "text": pos.strip(), "via": "parameters"}]
                     info["source"] = "parameters"
 
-        # приоритет: порядок в node_types, затем id
         prio = {t.lower(): i for i, t in enumerate(types)}
         cands.sort(key=lambda c: (prio.get(c["type"].lower(),
                                            prio.get(c["title"].lower(), len(prio))),
                                   _id_key(c["id"])))
-        # дедупликация одинаковых текстов
         seen_texts, uniq = set(), []
         for c in cands:
             key = " ".join(c["text"].split())
@@ -2331,7 +2396,7 @@ class PromptFromImageMetadata:
             else:
                 info["warnings"].append("index %s вне диапазона (0..%d)"
                                         % (index, len(cands) - 1))
-                chosen = cands[0] if cands else None
+                chosen = cands[0]
         elif select == "all":
             prompt = all_prompts
             info["selected"] = "all"
@@ -2340,8 +2405,7 @@ class PromptFromImageMetadata:
             prompt = chosen["text"]
             info["selected"] = chosen["id"]
 
-        return (prompt, all_prompts, len(cands),
-                json.dumps(info, ensure_ascii=False, indent=2))
+        return _out(prompt, all_prompts, len(cands))
 
 
 
