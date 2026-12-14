@@ -1859,6 +1859,490 @@ class ImageBrightnessMultiplier:
         return (result,)
 
 
+# -*- coding: utf-8 -*-
+"""
+Prompt from Image Metadata — извлечение промпта из метаданных изображения.
+
+PNG: tEXt / zTXt / iTXt chunks "prompt" и "workflow" (как читает сам ComfyUI),
+JPG/WEBP: fallback через EXIF (Prompt:/Workflow:/UserComment), A1111 parameters.
+Текст ищется в узлах easy showAnything / CLIPTextEncode (список типов настраивается),
+с обходом связей, если текст приходит из другого узла.
+"""
+
+import hashlib
+import json
+import os
+import struct
+import zlib
+
+import folder_paths
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+DEFAULT_TYPES = ["easy showAnything", "CLIPTextEncode"]
+TEXT_KEYS = ("text", "prompt", "string", "caption", "value",
+             "positive", "negative", "populated_text", "wildcard_text")
+
+
+# ---------------------------------------------------------------- helpers
+def _decode(b):
+    for enc in ("utf-8", "latin-1"):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return b.decode("utf-8", "replace")
+
+
+def _flatten(v, out=None):
+    """Собирает все строки из str / list / dict (виджеты бывают вложенными)."""
+    if out is None:
+        out = []
+    if isinstance(v, str):
+        if v.strip():
+            out.append(v)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            _flatten(x, out)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _flatten(x, out)
+    return out
+
+
+def _is_link(v):
+    """API-связь: [node_id, slot]."""
+    return (isinstance(v, (list, tuple)) and len(v) == 2
+            and isinstance(v[0], (str, int)) and isinstance(v[1], int)
+            and not isinstance(v[1], bool))
+
+
+def _json_or_none(s):
+    if isinstance(s, (dict, list)):
+        return s
+    if not isinstance(s, str):
+        return None
+    s = s.strip()
+    if not s or s[0] not in "{[":
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+
+
+def _id_key(nid):
+    try:
+        return (0, int(nid), "")
+    except Exception:
+        return (1, 0, str(nid))
+
+
+# ---------------------------------------------------------------- metadata
+def _png_chunks(data):
+    """Ручной разбор чанков PNG (аналог pnginfo во фронтенде ComfyUI)."""
+    info = {}
+    pos, n = 8, len(data)
+    while pos + 8 <= n:
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        ctype = data[pos + 4:pos + 8]
+        if length > n - pos - 12:
+            break
+        body = data[pos + 8:pos + 8 + length]
+        try:
+            if ctype == b"tEXt":
+                k, _, v = body.partition(b"\x00")
+                info[_decode(k)] = _decode(v)
+            elif ctype == b"zTXt":
+                k, _, rest = body.partition(b"\x00")
+                if rest:
+                    info[_decode(k)] = _decode(zlib.decompress(rest[1:]))
+            elif ctype == b"iTXt":
+                k, _, rest = body.partition(b"\x00")
+                if len(rest) >= 2:
+                    cflag = rest[0]
+                    rest = rest[2:]
+                    _lang, _, rest = rest.partition(b"\x00")
+                    _tr, _, txt = rest.partition(b"\x00")
+                    if cflag == 1:
+                        txt = zlib.decompress(txt)
+                    info[_decode(k)] = _decode(txt)
+        except Exception:
+            pass
+        pos += 12 + length
+    return info
+
+
+def _pil_info(path):
+    """Fallback: PIL info + EXIF (jpg/webp/png eXIf)."""
+    out = {}
+    if Image is None:
+        return out
+    try:
+        with Image.open(path) as im:
+            for k, v in (im.info or {}).items():
+                if isinstance(v, bytes):
+                    v = _decode(v)
+                if isinstance(v, str):
+                    out.setdefault(str(k), v)
+            try:
+                exif = im.getexif()
+            except Exception:
+                exif = None
+            if exif:
+                for _tag, v in exif.items():
+                    if isinstance(v, bytes):
+                        v = _decode(v)
+                    if not isinstance(v, str):
+                        continue
+                    s = v.lstrip("\x00").strip()
+                    for pref in ("ASCII\x00\x00\x00", "UNICODE\x00"):
+                        if s.startswith(pref):
+                            s = s[len(pref):].strip()
+                    low = s.lower()
+                    if low.startswith("prompt:"):
+                        out.setdefault("prompt", s[7:].strip())
+                    elif low.startswith("workflow:"):
+                        out.setdefault("workflow", s[9:].strip())
+                    elif s.startswith("{") and '"class_type"' in s:
+                        out.setdefault("prompt", s)
+                    elif s.startswith("{") and '"nodes"' in s:
+                        out.setdefault("workflow", s)
+                    elif "Negative prompt:" in s or low.startswith("steps:"):
+                        out.setdefault("parameters", s)
+    except Exception:
+        pass
+    return out
+
+
+def read_metadata(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    raw = _png_chunks(data) if data.startswith(PNG_SIG) else {}
+    if "prompt" not in raw and "workflow" not in raw:
+        for k, v in _pil_info(path).items():
+            raw.setdefault(k, v)
+    prompt = _json_or_none(raw.get("prompt"))
+    workflow = _json_or_none(raw.get("workflow"))
+    if not isinstance(prompt, dict):
+        prompt = None
+    if not isinstance(workflow, dict):
+        workflow = None
+    return raw, prompt, workflow
+
+
+# ---------------------------------------------------------------- text from nodes
+def _title(node, ntype):
+    t = node.get("title")
+    if t:
+        return str(t)
+    props = node.get("properties") or {}
+    return str(props.get("Node name for S&R") or ntype)
+
+
+def _widget_texts(node):
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict):
+        out = []
+        for k in TEXT_KEYS:
+            if k in named:
+                out += _flatten(named[k])
+        if out:
+            return out
+    wv = node.get("widgets_values")
+    if isinstance(wv, dict):
+        out = []
+        for k in TEXT_KEYS:
+            if k in wv:
+                out += _flatten(wv[k])
+        return out
+    return _flatten(wv)
+
+
+def _match(ntype, title, types):
+    tl = [t.lower() for t in types]
+    return ntype.lower() in tl or title.lower() in tl
+
+
+def _from_workflow(wf, types, follow_links, include_bypassed):
+    nodes = {}
+    for n in wf.get("nodes") or []:
+        if isinstance(n, dict) and n.get("id") is not None:
+            nodes[str(n["id"])] = n
+    for sg in ((wf.get("definitions") or {}).get("subgraphs") or []):
+        for n in (sg.get("nodes") or []):
+            if isinstance(n, dict) and n.get("id") is not None:
+                nodes.setdefault(str(n["id"]), n)
+
+    link_src = {}
+    for l in wf.get("links") or []:
+        if isinstance(l, (list, tuple)) and len(l) >= 3:
+            link_src[l[0]] = str(l[1])
+        elif isinstance(l, dict) and l.get("id") is not None:
+            link_src[l["id"]] = str(l.get("origin_id"))
+
+    def upstream(nid, seen, depth=0):
+        n = nodes.get(nid)
+        if n is None or depth > 16 or nid in seen:
+            return []
+        seen = seen | {nid}
+        t = _widget_texts(n)
+        if t:
+            return t
+        if not follow_links:
+            return []
+        for inp in n.get("inputs") or []:
+            if not isinstance(inp, dict):
+                continue
+            src = link_src.get(inp.get("link"))
+            if src:
+                t = upstream(src, seen, depth + 1)
+                if t:
+                    return t
+        return []
+
+    cands = []
+    for nid, n in nodes.items():
+        ntype = str(n.get("type") or "")
+        title = _title(n, ntype)
+        if not _match(ntype, title, types):
+            continue
+        if not include_bypassed and n.get("mode", 0) in (2, 4):
+            continue
+        linked = [i for i in (n.get("inputs") or [])
+                  if isinstance(i, dict) and i.get("link") is not None
+                  and (i.get("name") in TEXT_KEYS or i.get("widget"))]
+        text, via = "", "widget"
+        if follow_links and linked:
+            for i in linked:
+                src = link_src.get(i["link"])
+                if not src:
+                    continue
+                t = upstream(src, {nid})
+                if t:
+                    text, via = "\n".join(t), "link from #%s" % src
+                    break
+        if not text:
+            text = "\n".join(_widget_texts(n))
+            via = "widget (stale? input is linked)" if linked else "widget"
+        if text.strip():
+            cands.append({"id": nid, "type": ntype, "title": title,
+                          "text": text.strip(), "via": via})
+    return cands
+
+
+def _from_api(pr, types, follow_links, include_bypassed):
+    nodes = {str(k): v for k, v in pr.items()
+             if isinstance(v, dict) and v.get("class_type")}
+
+    def texts(nid, seen, depth=0):
+        n = nodes.get(nid)
+        if n is None or depth > 16 or nid in seen:
+            return []
+        seen = seen | {nid}
+        inputs = n.get("inputs") or {}
+        out = []
+        for k in TEXT_KEYS:
+            v = inputs.get(k)
+            if v is not None and not _is_link(v):
+                out += _flatten(v)
+        if out:
+            return out
+        if not follow_links:
+            return []
+        for v in inputs.values():
+            if _is_link(v):
+                t = texts(str(v[0]), seen, depth + 1)
+                if t:
+                    return t
+        return []
+
+    cands = []
+    for nid, n in nodes.items():
+        ntype = str(n.get("class_type") or "")
+        meta = n.get("_meta") or n.get("meta") or {}
+        title = str(meta.get("title") or ntype)
+        if not _match(ntype, title, types):
+            continue
+        t = texts(nid, set())
+        if t:
+            cands.append({"id": nid, "type": ntype, "title": title,
+                          "text": "\n".join(t).strip(), "via": "inputs"})
+    return cands
+
+
+# ---------------------------------------------------------------- node
+class PromptFromImageMetadata:
+    CATEGORY = "utils/metadata"
+    FUNCTION = "extract"
+    RETURN_TYPES = ("STRING", "STRING", "INT", "STRING")
+    RETURN_NAMES = ("prompt", "all_prompts", "count", "info")
+    OUTPUT_TOOLTIPS = ("Выбранный промпт",
+                       "Все найденные промпты через separator",
+                       "Сколько уникальных промптов найдено",
+                       "JSON-отчёт: источник, узлы, id, предупреждения")
+    DESCRIPTION = ("Читает метаданные PNG (prompt/workflow) и достаёт текст из "
+                   "easy showAnything / CLIPTextEncode. Поддерживает несколько "
+                   "узлов, обход связей, выбор по id/индексу.")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        input_dir = folder_paths.get_input_directory()
+        files = [f for f in os.listdir(input_dir)
+                 if os.path.isfile(os.path.join(input_dir, f))]
+        if hasattr(folder_paths, "filter_files_content_types"):
+            files = folder_paths.filter_files_content_types(files, ["image"])
+        else:
+            exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+            files = [f for f in files if f.lower().endswith(exts)]
+        return {
+            "required": {
+                "image": (sorted(files), {"image_upload": True}),
+                "node_types": ("STRING", {"default": ", ".join(DEFAULT_TYPES)}),
+                "select": (["first", "last", "longest", "by_index", "all"],
+                           {"default": "first"}),
+                "index": ("INT", {"default": 0, "min": -1000, "max": 1000}),
+                "node_id": ("STRING", {"default": ""}),
+                "metadata_source": (["auto", "workflow", "prompt"],
+                                    {"default": "auto"}),
+                "follow_links": ("BOOLEAN", {"default": True}),
+                "include_bypassed": ("BOOLEAN", {"default": False}),
+                "separator": ("STRING", {"default": "\\n\\n"}),
+            },
+            "optional": {
+                "image_path": ("STRING", {"default": ""}),
+            },
+        }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, image, image_path="", **kwargs):
+        if image_path and os.path.isfile(image_path):
+            return True
+        if not folder_paths.exists_annotated_filepath(image):
+            return "Invalid image file: %s" % image
+        return True
+
+    @classmethod
+    def IS_CHANGED(cls, image, image_path="", **kwargs):
+        path = image_path if (image_path and os.path.isfile(image_path)) \
+            else folder_paths.get_annotated_filepath(image)
+        try:
+            st = os.stat(path)
+            return hashlib.sha256(
+                ("%s|%s" % (st.st_mtime_ns, st.st_size)).encode()).hexdigest()
+        except Exception:
+            return float("nan")
+
+    def extract(self, image, node_types, select, index, node_id,
+                metadata_source, follow_links, include_bypassed, separator,
+                image_path=""):
+        path = image_path if (image_path and os.path.isfile(image_path)) \
+            else folder_paths.get_annotated_filepath(image)
+        sep = separator.replace("\\n", "\n").replace("\\t", "\t")
+        types = [t.strip() for t in (node_types or "").split(",") if t.strip()] \
+            or list(DEFAULT_TYPES)
+
+        info = {"file": os.path.basename(path), "warnings": []}
+        try:
+            raw, pr, wf = read_metadata(path)
+        except Exception as e:
+            info["warnings"].append("read error: %s" % e)
+            return ("", "", 0, json.dumps(info, ensure_ascii=False, indent=2))
+
+        info["metadata_keys"] = sorted(raw.keys())
+        if not pr and not wf:
+            info["warnings"].append("В файле нет метаданных ComfyUI "
+                                    "(prompt/workflow). Возможно, картинка "
+                                    "пересохранена/прошла через мессенджер.")
+
+        order = {"auto": ["workflow", "prompt"],
+                 "workflow": ["workflow"],
+                 "prompt": ["prompt"]}[metadata_source]
+        graphs = {"workflow": wf, "prompt": pr}
+
+        cands, used = [], None
+        for src in order:
+            g = graphs[src]
+            if not g:
+                continue
+            cands = (_from_workflow(g, types, follow_links, include_bypassed)
+                     if src == "workflow"
+                     else _from_api(g, types, follow_links, include_bypassed))
+            if cands:
+                used = src
+                break
+        info["source"] = used
+
+        # fallback: A1111 parameters
+        if not cands:
+            params = raw.get("parameters") or raw.get("Parameters")
+            if isinstance(params, str) and params.strip():
+                pos = params.split("Negative prompt:")[0].split("\nSteps:")[0]
+                if pos.strip():
+                    cands = [{"id": "-", "type": "parameters",
+                              "title": "A1111 parameters",
+                              "text": pos.strip(), "via": "parameters"}]
+                    info["source"] = "parameters"
+
+        # приоритет: порядок в node_types, затем id
+        prio = {t.lower(): i for i, t in enumerate(types)}
+        cands.sort(key=lambda c: (prio.get(c["type"].lower(),
+                                           prio.get(c["title"].lower(), len(prio))),
+                                  _id_key(c["id"])))
+        # дедупликация одинаковых текстов
+        seen_texts, uniq = set(), []
+        for c in cands:
+            key = " ".join(c["text"].split())
+            if key in seen_texts:
+                continue
+            seen_texts.add(key)
+            uniq.append(c)
+        cands = uniq
+
+        info["found"] = [{"id": c["id"], "type": c["type"], "title": c["title"],
+                          "chars": len(c["text"]), "via": c["via"]} for c in cands]
+
+        all_prompts = sep.join(c["text"] for c in cands)
+        chosen, prompt = None, ""
+
+        wanted = (node_id or "").strip().lstrip("#")
+        if wanted:
+            hit = [c for c in cands if c["id"] == wanted]
+            if hit:
+                chosen = hit[0]
+            else:
+                info["warnings"].append("Узел #%s не найден среди кандидатов" % wanted)
+        elif not cands:
+            info["warnings"].append("Не найдено узлов с текстом: %s" % ", ".join(types))
+        elif select == "first":
+            chosen = cands[0]
+        elif select == "last":
+            chosen = cands[-1]
+        elif select == "longest":
+            chosen = max(cands, key=lambda c: len(c["text"]))
+        elif select == "by_index":
+            i = index if index >= 0 else len(cands) + index
+            if 0 <= i < len(cands):
+                chosen = cands[i]
+            else:
+                info["warnings"].append("index %s вне диапазона (0..%d)"
+                                        % (index, len(cands) - 1))
+                chosen = cands[0] if cands else None
+        elif select == "all":
+            prompt = all_prompts
+            info["selected"] = "all"
+
+        if chosen is not None:
+            prompt = chosen["text"]
+            info["selected"] = chosen["id"]
+
+        return (prompt, all_prompts, len(cands),
+                json.dumps(info, ensure_ascii=False, indent=2))
+
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1890,4 +2374,5 @@ NODE_CLASS_MAPPINGS = {
     "RadialGradientMask": RadialGradientMaskNode,
     "ImageJoin": ImageJoin,
     "ImageBrightnessMultiplier": ImageBrightnessMultiplier,
+    "PromptFromImageMetadata": PromptFromImageMetadata,
 }
