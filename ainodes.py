@@ -2407,6 +2407,195 @@ class PromptFromImageMetadata:
 
         return _out(prompt, all_prompts, len(cands))
 
+"""
+ComfyUI-H3-Loop-Upscale-Bridge
+Мост между ComfyUI-MiniMaxH3-Loop и латентными апскейлерами MiniMax H3
+для двухпроходной генерации зацикленных видео.
+"""
+
+import torch
+
+import comfy.model_management
+import comfy.nested_tensor
+
+# --- константы синхронизированы с ComfyUI-MiniMaxH3-Loop (__init__.py) ---
+CLIP_LATENTS = 5                 # 5 латентных кадров на 17 пиксельных (1,4,4,4,4)
+VIDEO_TAIL = 2                   # хвост лупа: 2 латентных кадра = 5 пиксельных
+AUDIO_PER_CLIP = 17 * 40 / 24    # аудио-латентов на клип (аудио 40 лат/с, видео 24 fps)
+
+
+def _audio_span(clips):
+    # как audio_span() в Loop-узле
+    return round(clips * AUDIO_PER_CLIP)
+
+
+def _unpack_av(samples):
+    """LATENT['samples'] -> (video [B,24,T,H,W], audio [B,32,2,Ta] | None)."""
+    if getattr(samples, "is_nested", False):
+        tensors = list(samples.tensors) if hasattr(samples, "tensors") else list(samples.unbind())
+        if len(tensors) == 2:
+            return tensors[0], tensors[1]
+        if len(tensors) == 1:
+            return tensors[0], None
+        raise ValueError(f"[H3 Loop Bridge] Неожиданный nested-латент из {len(tensors)} тензоров.")
+    if torch.is_tensor(samples):
+        return samples, None
+    raise ValueError("[H3 Loop Bridge] LATENT['samples'] не тензор и не NestedTensor.")
+
+
+def _pack_av(video, audio):
+    if audio is None:
+        return {"samples": video}
+    return {"samples": comfy.nested_tensor.NestedTensor((video, audio))}
+
+
+def _check_video(video):
+    if video.ndim != 5 or video.shape[1] != 24:
+        raise ValueError(
+            "[H3 Loop Bridge] Ожидается видео-латент MiniMax H3 формы [B,24,T,H,W], "
+            f"получено {tuple(video.shape)}.")
+
+
+class H3LoopUpscalePrep:
+    """Снять хвост лупа и отделить аудио перед латентным апскейлом."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"latent": ("LATENT",)}}
+
+    RETURN_TYPES = ("LATENT", "LATENT", "H3_LOOP_INFO")
+    RETURN_NAMES = ("video_latent", "av_latent", "loop_info")
+    OUTPUT_TOOLTIPS = (
+        "Чистое видео без хвоста лупа и без аудио (B,24,T,H,W). В LBH Latent Upscaler 2D/3D.",
+        "Nested AV-латент без хвоста. Для MiniMax H3 Latent Upscale With Model / MMH3 Split Upscale.",
+        "Служебная информация + нетронутое аудио. Прямо в Restore-узел.",
+    )
+    FUNCTION = "prep"
+    CATEGORY = "video/MinimaxH3"
+    DESCRIPTION = ("Готовит Loop-латент H3 (17k+5 кадров) к латентному апскейлу: снимает "
+                   "2 хвостовых латентных кадра и хвост аудио, отделяет видео от аудио. "
+                   "После апскейла верни хвост узлом MiniMax H3 Loop Upscale Restore.")
+
+    def prep(self, latent):
+        video, audio = _unpack_av(latent["samples"])
+        _check_video(video)
+        t = int(video.shape[2])
+        if t < CLIP_LATENTS + VIDEO_TAIL or (t - VIDEO_TAIL) % CLIP_LATENTS != 0:
+            raise ValueError(
+                f"[H3 Loop Bridge] T={t}: это не Loop-латент H3. Длина видео должна быть "
+                f"17k+5 кадров (107, 158, 209, ...), т.е. T=5k+2 латентных кадров.")
+        clips = (t - VIDEO_TAIL) // CLIP_LATENTS
+        core_t = t - VIDEO_TAIL
+
+        video_core = video[:, :, :core_t].contiguous()
+
+        audio_core = None
+        orig_audio_t = 0
+        if audio is not None:
+            if audio.ndim != 4 or audio.shape[1] != 32:
+                raise ValueError(
+                    "[H3 Loop Bridge] Ожидается аудио-латент H3 [B,32,2,Ta], "
+                    f"получено {tuple(audio.shape)}.")
+            na = _audio_span(clips)
+            orig_audio_t = int(audio.shape[-1])
+            if orig_audio_t < na:
+                raise ValueError(
+                    f"[H3 Loop Bridge] Аудио короче лупа: {orig_audio_t} < {na} латентов.")
+            audio_core = audio[..., :na].contiguous()
+
+        info = {
+            "clips": clips,
+            "video_tail": VIDEO_TAIL,
+            "orig_video_t": t,
+            "core_video_t": core_t,
+            "orig_audio_t": orig_audio_t,
+            "core_audio_t": int(audio_core.shape[-1]) if audio_core is not None else 0,
+            "audio": audio,  # полный оригинальный аудио-латент, включая его хвост
+            "src_hw": (int(video.shape[3]), int(video.shape[4])),
+        }
+
+        dropped = [k for k in ("noise_mask", "batch_index") if k in latent]
+        if dropped:
+            print(f"[H3 Loop Bridge] Внимание: ключи {dropped} не переносятся через апскейл.")
+
+        print(f"[H3 Loop Bridge] prep: видео T {t}->{core_t} (снят хвост {VIDEO_TAIL}), "
+              f"аудио {orig_audio_t}->{info['core_audio_t']}, луп {clips * 17} кадров")
+        return ({"samples": video_core}, _pack_av(video_core, audio_core), info)
+
+
+class H3LoopUpscaleRestore:
+    """Вернуть хвост лупа и аудио после латентного апскейла."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "latent": ("LATENT",),
+            "loop_info": ("H3_LOOP_INFO",),
+        }}
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    OUTPUT_TOOLTIPS = ("Nested AV-латент T=5k+2 с восстановленным хвостом. Во второй проход "
+                       "с MiniMax H3 Loop или сразу в MiniMax H3 Loop Decode.",)
+    FUNCTION = "restore"
+    CATEGORY = "video/MinimaxH3"
+    DESCRIPTION = ("Возвращает хвост лупа (копию первых 2 латентных кадров уже увеличенного "
+                   "видео — так же его строит сам Loop-узел) и нетронутое аудио. Принимает "
+                   "как обычное видео, так и nested AV-латент после апскейла.")
+
+    def restore(self, latent, loop_info):
+        video, audio_in = _unpack_av(latent["samples"])
+        _check_video(video)
+        tail = int(loop_info["video_tail"])
+        core_t = int(loop_info["core_video_t"])
+        orig_t = int(loop_info["orig_video_t"])
+        t = int(video.shape[2])
+
+        head = video[:, :, :tail]
+        if t == core_t:
+            # апскейлер прошёл только тело лупа -> дописываем хвост копией начала
+            video_full = torch.cat([video, head.clone()], dim=2)
+        elif t == orig_t:
+            # хвост всё-таки прошёл через апскейлер -> перезаписываем его копией начала
+            video_full = torch.cat([video[:, :, :core_t], head.clone()], dim=2)
+        else:
+            raise ValueError(
+                f"[H3 Loop Bridge] Ожидалось T={core_t} (без хвоста) или T={orig_t} (с хвостом), "
+                f"получено T={t}. Тот ли loop_info подключён?")
+
+        # аудио: из входа (если апскейлер вернул nested AV) или сохранённое в loop_info
+        audio = audio_in if audio_in is not None else loop_info.get("audio")
+        orig_a = int(loop_info.get("orig_audio_t", 0))
+        audio_full = audio
+        if audio is not None and orig_a > 0:
+            a = int(audio.shape[-1])
+            if a < orig_a:
+                need = orig_a - a
+                if need > a:
+                    raise ValueError(
+                        f"[H3 Loop Bridge] Аудио слишком короткое: {a} латентов, "
+                        f"нужно добрать {need}. Проверь цепочку узлов.")
+                # хвост аудио = копия его начала (луп); Loop-узел всё равно строит его сам
+                audio_full = torch.cat([audio, audio[..., :need].clone()], dim=-1)
+            elif a > orig_a:
+                raise ValueError(
+                    f"[H3 Loop Bridge] Аудио длиннее оригинала: {a} > {orig_a}. "
+                    "Тот ли loop_info подключён?")
+
+        device = comfy.model_management.intermediate_device()
+        video_full = video_full.contiguous().to(device)
+        if audio_full is not None:
+            audio_full = audio_full.contiguous().to(device)
+        else:
+            print("[H3 Loop Bridge] restore: аудио нет — на выходе только видео.")
+
+        h, w = int(video_full.shape[3]), int(video_full.shape[4])
+        sh, sw = loop_info.get("src_hw", (h, w))
+        print(f"[H3 Loop Bridge] restore: видео T {t}->{int(video_full.shape[2])} (+хвост {tail}), "
+              f"{sw * 16}x{sh * 16}->{w * 16}x{h * 16}px, "
+              f"аудио {int(audio_full.shape[-1]) if audio_full is not None else 0} латентов")
+        return (_pack_av(video_full, audio_full),)
+
 
 
 NODE_CLASS_MAPPINGS = {
@@ -2439,4 +2628,6 @@ NODE_CLASS_MAPPINGS = {
     "ImageJoin": ImageJoin,
     "ImageBrightnessMultiplier": ImageBrightnessMultiplier,
     "PromptFromImageMetadata": PromptFromImageMetadata,
+    "H3LoopUpscalePrep": H3LoopUpscalePrep,
+    "H3LoopUpscaleRestore": H3LoopUpscaleRestore,
 }
